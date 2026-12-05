@@ -11,7 +11,12 @@ PKG_RELEASE:=$(if $(BUILD_DATE),$(BUILD_DATE),$(shell TZ=Asia/Shanghai date +%Y%
 
 LUCI_TITLE:=MQTT Manager - Mosquitto Broker Management
 LUCI_DESCRIPTION:=A LuCI panel to manage, inspect and configure the Mosquitto MQTT broker (status, users, firewall, TLS, components).
-LUCI_DEPENDS:=+mosquitto +mosquitto-ssl
+# 只依赖虚拟包 mosquitto：由 mosquitto-ssl / mosquitto-nossl 任一提供。
+# 之前写死 +mosquitto-ssl 会把 ssl 变体钉死在系统里，导致：
+#   - apk del mosquitto 被依赖拦住
+#   - 想换 mosquitto-nossl 时报 conflicts: mosquitto-ssl[...]
+# 快照固件出现 libwebsockets ABI 漂移时，用户无法退到 nossl 变体规避。
+LUCI_DEPENDS:=+mosquitto
 LUCI_PKGARCH:=all
 LUCI_MAINTAINER:=zk6685 <zk6685@qq.com>
 
