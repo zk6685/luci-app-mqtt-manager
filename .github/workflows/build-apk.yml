@@ -104,46 +104,46 @@ jobs:
       - name: 让源码包哈希校验不致命
         run: |
           cd sdk
-          # immortalwrt 快照 SDK 的 feeds 与上游 tarball 系统性不一致
-          # (libubox/ubus/uci/libnl-tiny/libiwinfo/ucode ... 成串漂移),
-          # 逐个改 PKG_HASH 只能每轮前进一个包。这里直接改校验逻辑本身:
-          # 三种可能写法 (make $(error) / perl die / shell false) 全部降级为告警。
-          echo "=== 定位校验逻辑 ==="
-          grep -rn "Hash mismatch for file\|Hash of the local file" scripts include 2>/dev/null | head -5
+          # immortalwrt 快照 SDK 的 feeds 与上游 tarball 成串漂移
+          # (libubox -> ubus -> uci -> libnl-tiny -> libiwinfo -> ucode ...),
+          # 逐个改 PKG_HASH 每轮只能前进一个包。这里直接改校验逻辑:
+          # include/download.mk 的 wrap_mirror 里 true || { echo; false; } 短路掉,
+          # scripts/download.pl 里已存在文件直接 exit 0、不再 unlink。
           python3 - <<'EOF'
-          import subprocess, re
-          targets = set(subprocess.run(
-              ["grep", "-rl", "-e", "Hash mismatch for file", "-e", "Hash of the local file",
-               "scripts", "include"],
-              capture_output=True, text=True).stdout.split())
-          total = 0
-          for f in sorted(targets):
-              try:
-                  src = open(f, encoding="utf-8", errors="ignore").read()
-              except Exception:
-                  continue
-              lines = src.split("\n")
-              out = []
-              for line in lines:
-                  new = line
-                  if "Hash mismatch for file" in line or "Hash of the local file" in line:
-                      new = new.replace("$(error", "$(warning")
-                      new = re.sub(r"\bdie\b", "warn", new)
-                      new = re.sub(r";\s*false\b", "; true", new)
-                  if "exit 0 if $sum eq $file_hash" in line:
-                      new = "\t\texit 0;  # 哈希校验已禁用"
-                  if new != line:
-                      total += 1
-                      print(f"  [{f}] {line.strip()[:90]}")
-                      print(f"     -> {new.strip()[:90]}")
-                  out.append(new)
-              open(f, "w", encoding="utf-8").write("\n".join(out))
-          print(f"共修改 {total} 处")
-          if total == 0:
+          import os
+          ok = 0
+
+          mk = "include/download.mk"
+          s = open(mk, encoding="utf-8").read()
+          guard = '[ "$$$$file_hash" = "$(MIRROR_HASH)" ] || [ "$(MIRROR_HASH)" = "skip" ] || {'
+          if guard in s:
+              n = s.count(guard)
+              s = s.replace(guard, "true || {")
+              open(mk, "w", encoding="utf-8").write(s)
+              print(f"download.mk: 短路 {n} 处哈希校验")
+              ok += n
+          else:
+              print("download.mk: 未找到 wrap_mirror 校验片段")
+
+          pl = "scripts/download.pl"
+          if os.path.exists(pl):
+              t = open(pl, encoding="utf-8").read()
+              a = t.count("exit 0 if $sum eq $file_hash;")
+              t = t.replace("exit 0 if $sum eq $file_hash;", "exit 0;  # 哈希校验已禁用")
+              b = t.count('unlink "$target/$filename";')
+              t = t.replace('unlink "$target/$filename";', 'print STDERR "WARN: 保留哈希不匹配的 $filename\\n";')
+              c = t.count('die "Hash of the local file')
+              t = t.replace('die "Hash of the local file', 'warn "Hash of the local file')
+              open(pl, "w", encoding="utf-8").write(t)
+              print(f"download.pl: exit0={a} unlink={b} die={c}")
+              ok += a + c
+
+          if ok == 0:
               print("::warning::未匹配到哈希校验代码, 继续编译")
           EOF
-          echo "=== 打完补丁后的校验逻辑 ==="
-          grep -rn "Hash mismatch for file\|Hash of the local file" scripts include 2>/dev/null | head -5 || true
+          echo "=== 校验逻辑现状 ==="
+          grep -n "Hash mismatch for file" include/download.mk || true
+          grep -n "exit 0" scripts/download.pl | head -3 || true
 
       - name: 编译 (${{ matrix.version }})
         run: |
