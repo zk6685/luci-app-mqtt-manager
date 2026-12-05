@@ -235,6 +235,23 @@ repair_mosquitto() {
     return 1
 }
 
+# 启动前预检：二进制所需 .so 在本机不存在、但存在更高版本时，补一条软链。
+# 场景：快照固件把 libwebsockets 升到 4.4(so.23)，而 mosquitto 二进制仍按
+# 4.3(so.21) 编译 —— 链接阶段就失败，syslog 里没有一行 mosquitto。
+ensure_mosquitto_runtime() {
+    BIN=$(command -v mosquitto 2>/dev/null) || return 0
+    NEED=$(ldd "$BIN" 2>&1 | grep -E "not found|No such file" | grep -oE 'lib[a-zA-Z0-9._+-]+\.so\.[0-9]+' | sort -u | head -1)
+    [ -z "$NEED" ] && return 0
+    BASE=$(basename "$NEED")
+    LIBB=${BASE%%.so.*}
+    HAVE=$(ls /usr/lib/${LIBB}.so.* 2>/dev/null | sort -V 2>/dev/null | tail -1)
+    [ -z "$HAVE" ] && HAVE=$(ls /usr/lib/${LIBB}.so.* 2>/dev/null | tail -1)
+    [ -z "$HAVE" ] && return 0
+    if ln -sf "$HAVE" "/usr/lib/$BASE" 2>/dev/null; then
+        echo ">>> 检测到 ABI 漂移，已补软链 $BASE -> $(basename "$HAVE")"
+    fi
+}
+
 # ---------- status ----------
 case "$ACTION" in
     status)
@@ -267,6 +284,7 @@ case "$ACTION" in
             done
         fi
         rm -f /tmp/mosquitto.generated.conf
+        ensure_mosquitto_runtime
         /etc/init.d/mosquitto start >/dev/null 2>&1
         sleep 2
         if pidof mosquitto >/dev/null 2>&1; then echo "Mosquitto 已重启"; else echo "重启失败"; mosquitto_diag; direct_start; echo "--- 系统日志 ---"; logread 2>/dev/null | grep -i mosquitto | grep -v "crash loop" | tail -5; fi
@@ -300,6 +318,8 @@ case "$ACTION" in
         fi
         # 删除旧生成配置，强制 init 脚本重新生成
         rm -f /tmp/mosquitto.generated.conf
+        # 启动前补 ABI 漂移软链（缺库时 mosquitto 会在链接阶段直接死，无日志）
+        ensure_mosquitto_runtime
         # 启动
         /etc/init.d/mosquitto start >/dev/null 2>&1
         sleep 2

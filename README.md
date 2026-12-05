@@ -78,14 +78,19 @@ LuCI 面板插件，用于在 **OpenWrt / ImmortalWrt / PonWrt** 上一站式管
 - **全员 not authorised**：自动补写 `password_file` 并修正属主权限
 - **Address in use**：检测并清理重复 listener 段
 - **保存假成功**：巡检信息保存后回读校验，区分真写入与失败
+- **动态库 ABI 漂移**：快照固件升级 `libwebsockets` 后，`mosquitto` 仍按旧 ABI 链接，启动即死且 syslog 无任何记录。插件在启动前自动检测缺失 `.so`，若本机存在更高版本则补软链
+- **故障日志被淹没**：`logread | grep mosquitto` 会把 procd 的 `crash loop` 行一起抓进来，真正的报错被挤掉；现已过滤 procd 噪声并改为实测诊断
 
 ---
 
 ## 依赖
 
-- `mosquitto`（MQTT broker）
-- `mosquitto-ssl` / `mosquitto-client`（客户端工具，用于连通性测试）
+- `mosquitto`（MQTT broker，虚拟包，由 `mosquitto-ssl` 或 `mosquitto-nossl` 任一提供）
+- `mosquitto-client-ssl` / `mosquitto-client-nossl`（客户端工具，用于连通性测试）
 - LuCI（`luci-base`）
+
+> 插件只依赖虚拟包 `mosquitto`，不再写死 `mosquitto-ssl`。这样在快照固件出现
+> 依赖库 ABI 漂移时，可以自由切换到 `mosquitto-nossl` 规避，不会被插件挡住。
 
 ---
 
