@@ -200,10 +200,38 @@ repair_mosquitto() {
         echo ">>> ✅ 依赖已修复，现在可以启动 Mosquitto"
         return 0
     fi
+    # ABI 版本漂移专用处置：二进制要 .so.N，磁盘上只有 .so.M。
+    # 典型：mosquitto 要 libwebsockets.so.21，实际装的是 so.23 —— 快照仓库里
+    # mosquitto 没跟着 libwebsockets 重建，apk --upgrade 又认为它已是最新。
+    NEED=$(printf '%s\n' "$STILL" | grep -oE 'lib[a-zA-Z0-9._+-]+\.so\.[0-9]+' | sort -u | head -1)
+    if [ -n "$NEED" ]; then
+        NEED_BASE=$(basename "$NEED")
+        LIB_BASE=$(printf '%s' "$NEED_BASE" | sed -E 's/\.so\.[0-9]+$//')
+        HAVE=$(ls /usr/lib/${LIB_BASE}.so.* 2>/dev/null | head -1)
+        if [ -n "$HAVE" ]; then
+            echo ">>> 检测到 ABI 漂移：需要 $NEED_BASE，磁盘上只有 $(basename "$HAVE")"
+            echo ">>> 原因：快照仓库中的 mosquitto 未随依赖库重建（仓库侧问题）"
+            echo ">>> 处置方案(任选):"
+            echo "    ① 换精简变体  apk del mosquitto && apk add mosquitto-nossl"
+            echo "    ② 装正式版    wget <25.12仓库>/mosquitto-ssl-*.apk 后 apk add --allow-untrusted ./包名"
+            echo "    ③ 临时软链    ln -sf $HAVE /usr/lib/$NEED_BASE"
+            # 自动执行可逆的一步：软链兜底；链接后仍有缺库则回滚
+            if ln -sf "$HAVE" "/usr/lib/$NEED_BASE" 2>/dev/null; then
+                if ldd "${BIN:-/usr/sbin/mosquitto}" 2>&1 | grep -qE "not found|No such file"; then
+                    echo ">>> 软链后仍缺库，已回滚软链"
+                    rm -f "/usr/lib/$NEED_BASE"
+                else
+                    echo ">>> 已创建软链 $NEED_BASE -> $(basename "$HAVE")，依赖已满足"
+                    return 0
+                fi
+            fi
+            return 1
+        fi
+    fi
+
     echo ">>> ❌ 依赖仍未修复："
     printf '%s\n' "$STILL" | head -3 | sed 's/^/    /'
-    echo ">>> 仓库可能尚未重建匹配 ABI 的包，可尝试:"
-    echo "    apk add --force-overwrite mosquitto-nossl    # 无 websockets 依赖的精简版"
+    echo ">>> 可尝试: apk del mosquitto && apk add mosquitto-nossl    # 精简版，无 websockets 依赖"
     return 1
 }
 
