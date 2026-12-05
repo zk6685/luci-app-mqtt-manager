@@ -92,10 +92,12 @@ mosquitto_diag() {
     fi
     echo "[1] ✅ 可执行文件 $(command -v mosquitto)"
 
-    # 2) 动态库缺失（升级后 ABI 不匹配会表现为瞬间退出、无任何日志）
-    MISSING=$(ldd "$(command -v mosquitto)" 2>/dev/null | grep -i "not found" | awk '{print $1}' | tr '\n' ' ')
+    # 2) 动态库缺失（快照固件 ABI 升级后最常见：动态链接器在 main() 之前就失败，
+    #    所以 syslog 里没有一行 mosquitto，只有 procd 的 crash loop）
+    MISSING=$(ldd "$(command -v mosquitto)" 2>&1 | grep -E "not found|No such file" | grep -oE 'lib[a-zA-Z0-9._+-]+\.so(\.[0-9]+)*' | sort -u | tr '\n' ' ')
     if [ -n "$MISSING" ]; then
-        echo "[2] ❌ 缺少动态库: $MISSING（需重装 mosquitto-libs / libmosquitto）"
+        echo "[2] ❌ 缺少动态库: $MISSING"
+        echo "    → 点「修复依赖」，或执行: apk update && apk add --force-overwrite --upgrade mosquitto"
     else
         echo "[2] ✅ 动态库完整"
     fi
@@ -154,6 +156,54 @@ direct_start() {
         echo ">>> 注意：此方式不受 procd 看护，路由器重启后需再次点「启动」"
         return 0
     fi
+    return 1
+}
+
+# 修复 mosquitto 动态库依赖缺失（典型：libwebsockets.so.21 找不到）
+# 快照固件 r0-xxxx 会不定期重打包基础库，ABI 版本一变，mosquitto 就起不来，
+# 而且因为失败发生在动态链接阶段，syslog 里没有任何 mosquitto 记录。
+repair_mosquitto() {
+    echo "--- 修复依赖 ---"
+    BIN=$(command -v mosquitto 2>/dev/null)
+    if [ -z "$BIN" ]; then
+        echo ">>> 未安装 mosquitto，尝试安装"
+    fi
+    command -v apk >/dev/null 2>&1 || { echo ">>> 非 apk 系统，跳过自动修复"; return 1; }
+
+    apk update >/dev/null 2>&1
+
+    MISS=$(ldd "${BIN:-/usr/sbin/mosquitto}" 2>&1 | grep -E "not found|No such file" | grep -oE 'lib[a-zA-Z0-9._+-]+\.so(\.[0-9]+)*' | sort -u)
+    PKGS=""
+    for lib in $MISS; do
+        case "$lib" in
+            libwebsockets.so*)              PKGS="$PKGS libwebsockets-full libwebsockets" ;;
+            libssl.so*|libcrypto.so*)       PKGS="$PKGS libopenssl3 libopenssl" ;;
+            libcares.so*)                   PKGS="$PKGS libcares" ;;
+            libcjson.so*)                   PKGS="$PKGS libcjson" ;;
+            libuuid.so*)                    PKGS="$PKGS libuuid" ;;
+            libmosquitto.so*)               PKGS="$PKGS libmosquitto" ;;
+            *) ;;
+        esac
+    done
+    if [ -n "$PKGS" ]; then
+        echo ">>> 缺少: $(printf '%s' "$MISS" | tr '\n' ' ')"
+        echo ">>> 尝试安装: $PKGS"
+        apk add --force-overwrite $PKGS >/dev/null 2>&1
+    fi
+
+    # 兜底：按当前仓库版本整体重装 mosquitto，连带把 ABI 对齐的依赖拉齐
+    echo ">>> 按仓库版本重装 mosquitto"
+    apk add --force-overwrite --upgrade mosquitto >/dev/null 2>&1
+
+    STILL=$(ldd "${BIN:-/usr/sbin/mosquitto}" 2>&1 | grep -E "not found|No such file")
+    if [ -z "$STILL" ]; then
+        echo ">>> ✅ 依赖已修复，现在可以启动 Mosquitto"
+        return 0
+    fi
+    echo ">>> ❌ 依赖仍未修复："
+    printf '%s\n' "$STILL" | head -3 | sed 's/^/    /'
+    echo ">>> 仓库可能尚未重建匹配 ABI 的包，可尝试:"
+    echo "    apk add --force-overwrite mosquitto-nossl    # 无 websockets 依赖的精简版"
     return 1
 }
 
@@ -230,6 +280,13 @@ case "$ACTION" in
         else
             echo "启动失败"
             mosquitto_diag
+            # 依赖缺失（ABI 漂移）时自动修一次再试，避免用户反复点启动
+            if ldd "$(command -v mosquitto 2>/dev/null || echo /usr/sbin/mosquitto)" 2>&1 | grep -qE "not found|No such file"; then
+                repair_mosquitto
+                rm -f "$CONF_FILE"
+                /etc/init.d/mosquitto start >/dev/null 2>&1
+                sleep 2
+            fi
             direct_start
             echo "--- 系统日志 ---"
             logread 2>/dev/null | grep -i mosquitto | grep -v "crash loop" | tail -5
@@ -250,6 +307,25 @@ case "$ACTION" in
     # 独立诊断入口：不启动服务，只输出启动失败的可能原因与前台试跑结果
     diag)
         mosquitto_diag
+        ;;
+
+    # 修复 mosquitto 动态库依赖（快照固件 ABI 漂移导致起不来时用）
+    repair_deps)
+        repair_mosquitto
+        ;;
+
+    # 诊断 + 修复 + 直接启动，一条命令救活服务
+    rescue)
+        mosquitto_diag
+        repair_mosquitto || true
+        rm -f "$CONF_FILE"
+        /etc/init.d/mosquitto start >/dev/null 2>&1
+        sleep 2
+        if pidof mosquitto >/dev/null 2>&1; then
+            echo ">>> ✅ Mosquitto 已启动"
+        else
+            direct_start || echo ">>> ❌ 仍未启动，请把以上诊断输出反馈"
+        fi
         ;;
 
     # ---------- config ----------
