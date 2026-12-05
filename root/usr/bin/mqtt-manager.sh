@@ -75,6 +75,88 @@ ensure_pwfile() {
     fi
 }
 
+# ---------- 启动失败诊断 ----------
+# 只从 logread 抓日志时，procd 的 "Instance mosquitto::instance1 s in a crash
+# loop N crashes" 会把 mosquitto 自己的错误行全部挤出尾部，前端只看到 crash
+# loop 却看不到原因。这里直接实测：二进制是否存在、动态库是否完整、端口是否
+# 被占、配置能否被 mosquitto 接受，最后用前台试跑拿到真实报错。
+mosquitto_diag() {
+    CONF="$CONF_FILE"
+    echo "--- 诊断 ---"
+
+    # 1) 可执行文件（固件升级 / 包被移除后最常见）
+    if ! command -v mosquitto >/dev/null 2>&1; then
+        echo "[1] ❌ 未找到 mosquitto 可执行文件：服务端未安装，procd 反复拉起失败"
+        echo "    → 到「组件管理」重新安装 mosquitto"
+        return 0
+    fi
+    echo "[1] ✅ 可执行文件 $(command -v mosquitto)"
+
+    # 2) 动态库缺失（升级后 ABI 不匹配会表现为瞬间退出、无任何日志）
+    MISSING=$(ldd "$(command -v mosquitto)" 2>/dev/null | grep -i "not found" | awk '{print $1}' | tr '\n' ' ')
+    if [ -n "$MISSING" ]; then
+        echo "[2] ❌ 缺少动态库: $MISSING（需重装 mosquitto-libs / libmosquitto）"
+    else
+        echo "[2] ✅ 动态库完整"
+    fi
+
+    # 3) 配置文件
+    if [ ! -f "$CONF" ]; then
+        echo "[3] ❌ 未生成 $CONF（init 脚本未成功生成配置）"
+    else
+        echo "[3] ✅ 配置文件存在 ($(wc -c < "$CONF" 2>/dev/null) 字节)"
+    fi
+
+    # 4) 端口占用：取 conf 里第一个端口
+    PORT=$(awk '/^port /{print $2; exit} /^listener /{print $2; exit}' "$CONF" 2>/dev/null)
+    [ -z "$PORT" ] && PORT=1883
+    HOLDER=$( (netstat -lnp 2>/dev/null || ss -lnp 2>/dev/null) | grep -E ":$PORT[[:space:]]" | grep -v mosquitto | head -1 )
+    if [ -n "$HOLDER" ]; then
+        echo "[4] ❌ 端口 $PORT 被其他进程占用: $HOLDER"
+    else
+        echo "[4] ✅ 端口 $PORT 未被占用"
+    fi
+
+    # 5) 前台试跑：唯一能拿到真实报错的手段（后台启动的 stderr 常被丢弃）
+    if [ -f "$CONF" ]; then
+        echo "[5] 前台试跑 mosquitto -c $CONF（3 秒）:"
+        if command -v timeout >/dev/null 2>&1; then
+            RUNOUT=$(timeout 3 mosquitto -c "$CONF" -v 2>&1 | head -20)
+        else
+            RUNOUT=$(mosquitto -c "$CONF" -v 2>&1 & sleep 3; kill $! 2>/dev/null)
+        fi
+        if [ -z "$RUNOUT" ]; then
+            echo "    (无输出，可能已正常启动后被 timeout 结束)"
+        else
+            printf '%s\n' "$RUNOUT" | sed 's/^/    /'
+        fi
+    fi
+
+    # 6) 密码文件可读性（上一版已知坑）
+    PF=$(uci -q get mosquitto.mosquitto.password_file 2>/dev/null)
+    [ -z "$PF" ] && PF="$PASSWD_FILE"
+    if [ -f "$PF" ]; then
+        echo "[6] 密码文件 $PF: $(ls -l "$PF" 2>/dev/null | awk '{print $1, $3":"$4, $5"字节"}')"
+    else
+        echo "[6] ❌ 密码文件不存在: $PF"
+    fi
+}
+
+# procd 反复拉起失败时，绕过 init 脚本直接启动，先让服务可用
+direct_start() {
+    CONF="$CONF_FILE"
+    [ -f "$CONF" ] || return 1
+    command -v mosquitto >/dev/null 2>&1 || return 1
+    mosquitto -c "$CONF" -d >/dev/null 2>&1
+    sleep 2
+    if pidof mosquitto >/dev/null 2>&1; then
+        echo ">>> ✅ 已绕过 procd 直接启动 Mosquitto，服务当前可用"
+        echo ">>> 注意：此方式不受 procd 看护，路由器重启后需再次点「启动」"
+        return 0
+    fi
+    return 1
+}
+
 # ---------- status ----------
 case "$ACTION" in
     status)
@@ -109,7 +191,7 @@ case "$ACTION" in
         rm -f /tmp/mosquitto.generated.conf
         /etc/init.d/mosquitto start >/dev/null 2>&1
         sleep 2
-        if pidof mosquitto >/dev/null 2>&1; then echo "Mosquitto 已重启"; else echo "重启失败"; logread 2>/dev/null | grep mosquitto | tail -5; fi
+        if pidof mosquitto >/dev/null 2>&1; then echo "Mosquitto 已重启"; else echo "重启失败"; mosquitto_diag; direct_start; echo "--- 系统日志 ---"; logread 2>/dev/null | grep -i mosquitto | grep -v "crash loop" | tail -5; fi
         ;;
 
     start)
@@ -146,10 +228,11 @@ case "$ACTION" in
         if pidof mosquitto >/dev/null 2>&1; then
             echo "Mosquitto 已启动"
         else
-            echo "启动失败，最近日志:"
-            logread 2>/dev/null | grep mosquitto | tail -8
-            echo "--- 生成配置内容 ---"
-            cat /tmp/mosquitto.generated.conf 2>/dev/null || echo "(无)"
+            echo "启动失败"
+            mosquitto_diag
+            direct_start
+            echo "--- 系统日志 ---"
+            logread 2>/dev/null | grep -i mosquitto | grep -v "crash loop" | tail -5
         fi
         ;;
 
@@ -162,6 +245,11 @@ case "$ACTION" in
             sleep 1
         fi
         if pidof mosquitto >/dev/null 2>&1; then echo "停止失败"; else echo "Mosquitto 已停止"; fi
+        ;;
+
+    # 独立诊断入口：不启动服务，只输出启动失败的可能原因与前台试跑结果
+    diag)
+        mosquitto_diag
         ;;
 
     # ---------- config ----------
@@ -322,7 +410,7 @@ case "$ACTION" in
         fi
         echo ""
         echo "[12] 最近连接日志:"
-        logread 2>/dev/null | grep -i mosquitto | tail -10
+        logread 2>/dev/null | grep -i mosquitto | grep -v "crash loop" | tail -10
         ;;
 
     # ---------- firewall ----------
